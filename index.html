@@ -172,6 +172,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
   var TYPES = ["Hotel", "Repas", "Carburant", "Peage", "Parking", "Autre"];
   var EMP = { prenom: "Omar", nom: "Ben Sekkou", entreprise: "Syntegon Telstar France", matricule: "AB-123-CD" };
   var STORE_KEY = "gestion-itinerant-demo-v2";
+  var APP_VERSION = "pdf-images-2"; // doit correspondre à la version renvoyée par /api/read-invoice
 
   var I = {
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>',
@@ -452,32 +453,117 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       img.src = url;
     });
   }
-  var PDF_MAX = 2900000; // au-delà, l'envoi dépasse la limite de Vercel (~4,5 Mo une fois encodé)
   // Branché sur Supabase plus tard : return { Authorization: "Bearer " + session.access_token };
   function authHeaders() { return {}; }
-  function fileB64(f) {
+
+  // --- PDF : chaque page est dessinée en image dans le navigateur (pdf.js, chargé seulement si on importe un PDF),
+  // puis traitée exactement comme une photo. Aucune dépendance serveur.
+  var PDFJS_URL = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+  var PDFJS_WORKER = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+  var PDF_MAX_PAGES = 8;        // pages lues par PDF (chaque page = 1 appel Gemini)
+  var PDF_FILE_MAX = 25 * 1024 * 1024;
+  var PDF_IMG_MAX = 1400;       // plus grand côté de l'image d'une page (px)
+  var PDF_IMG_QUALITY = 0.7;
+
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
     return new Promise(function (resolve, reject) {
-      var r = new FileReader();
-      r.onload = function () { resolve(String(r.result).split(",")[1]); };
-      r.onerror = function () { reject({ code: "image_rejected" }); };
-      r.readAsDataURL(f);
+      var el = document.createElement("script");
+      el.src = PDFJS_URL;
+      el.onload = function () { window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER; resolve(window.pdfjsLib); };
+      el.onerror = function () { reject({ code: "pdf_lib" }); };
+      document.head.appendChild(el);
     });
   }
-  // Prépare le fichier une seule fois : image réduite (aussi utilisée comme miniature) ou PDF tel quel.
+  function renderPdfPages(file, onProgress) {
+    if (file.size > PDF_FILE_MAX) return Promise.reject({ code: "pdf_too_big" });
+    return Promise.all([loadPdfJs(), file.arrayBuffer()]).then(function (r) {
+      return r[0].getDocument({ data: r[1] }).promise;
+    }).then(function (pdf) {
+      var total = Math.min(pdf.numPages, PDF_MAX_PAGES), out = [];
+      out.numPages = pdf.numPages;
+      function next(n) {
+        if (n > total) { pdf.destroy(); return out; }
+        return pdf.getPage(n).then(function (page) {
+          var base = page.getViewport({ scale: 1 });
+          var v = page.getViewport({ scale: Math.min(3, PDF_IMG_MAX / Math.max(base.width, base.height)) });
+          var c = document.createElement("canvas");
+          c.width = Math.round(v.width); c.height = Math.round(v.height);
+          var ctx = c.getContext("2d");
+          ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height); // fond blanc : sinon les zones transparentes deviennent noires en JPEG
+          return page.render({ canvasContext: ctx, viewport: v }).promise.then(function () {
+            out.push(c.toDataURL("image/jpeg", PDF_IMG_QUALITY).split(",")[1]);
+            page.cleanup();
+            onProgress(n, total);
+            return next(n + 1);
+          });
+        });
+      }
+      return Promise.resolve(next(1));
+    }).catch(function (e) {
+      if (e && e.code) throw e;
+      throw { code: e && e.name === "PasswordException" ? "pdf_locked" : "pdf_unreadable" };
+    });
+  }
+
+  // --- file d'attente : 2 lectures Gemini en parallèle maximum
+  var queue = [], running = 0;
+  function pump() {
+    while (running < 2 && queue.length) {
+      var sc = queue.shift();
+      if (scans.indexOf(sc) < 0) continue; // supprimé entre-temps
+      running++;
+      analyse(sc).then(function () { running--; pump(); });
+    }
+  }
+  function enqueue(sc) { queue.push(sc); pump(); }
+
+  function newScan(f, extra) {
+    var sc = { id: "s" + (++scanSeq), file: f, name: f.name, label: "", holder: false, preview: "", payload: null, status: "loading", error: "", fields: null };
+    for (var k in extra) sc[k] = extra[k];
+    scans.push(sc);
+    return sc;
+  }
+  // Un PDF = une carte provisoire, remplacée par une carte par page dès que les pages sont converties.
+  function addPdf(f) {
+    var holder = newScan(f, { holder: true, label: f.name });
+    render();
+    renderPdfPages(f, function (done, total) { holder.label = f.name + " · " + done + "/" + total; render(); }).then(function (pages) {
+      var at = scans.indexOf(holder);
+      if (at < 0) return;
+      var items = pages.map(function (b64, i) {
+        return {
+          id: "s" + (++scanSeq), file: f, name: f.name, holder: false, group: holder.id,
+          label: f.name + (pages.length > 1 ? " · page " + (i + 1) + "/" + pages.length : ""),
+          preview: "data:image/jpeg;base64," + b64, payload: { b64: b64, mime: "image/jpeg" },
+          status: "loading", error: "", fields: null
+        };
+      });
+      scans.splice.apply(scans, [at, 1].concat(items));
+      if (pages.numPages > pages.length) toast("PDF limité aux " + pages.length + " premières pages");
+      items.forEach(enqueue);
+    }).catch(function (e) {
+      holder.status = "error";
+      holder.error = scanError(e && e.code);
+      render();
+    });
+  }
+
   function prepare(sc) {
     if (sc.payload) return Promise.resolve(sc.payload);
-    if (sc.isPdf) {
-      if (sc.file.size > PDF_MAX) return Promise.reject({ code: "pdf_too_big" });
-      return fileB64(sc.file).then(function (b64) { return (sc.payload = { b64: b64, mime: "application/pdf" }); });
-    }
     return compressImage(sc.file).then(function (b64) {
       sc.preview = "data:image/jpeg;base64," + b64;
       return (sc.payload = { b64: b64, mime: "image/jpeg" });
     });
   }
+  function payloadFile(sc) { // uniquement pour l'aperçu dans Claude
+    var bin = atob(sc.payload.b64), u = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return new File([u], "page.jpg", { type: sc.payload.mime });
+  }
   function readInvoice(sc) {
     return getSample().then(function (sample) {
-      if (sample) return sample.json(SCAN_PROMPT, { images: sc.file });
+      if (sample) return sample.json(SCAN_PROMPT, { images: payloadFile(sc) });
       return fetch(API_URL, {
         method: "POST",
         headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
@@ -485,6 +571,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       }).then(function (r) {
         if (r.status === 404) return demoRead();      // pas d'API (ouverture en local) : lecture simulée
         if (r.status === 401) throw { code: "auth" };
+        if (r.status === 400) throw { code: "bad_request" };
         if (r.status === 429) throw { code: "rate_limited" };
         if (!r.ok) throw { code: "api_error" };
         return r.json();
@@ -499,7 +586,11 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       images_unavailable: "L'envoi de photos n'est pas disponible dans cet aperçu.",
       image_rejected: "Photo refusée (format ou taille). Essaie une autre photo.",
       auth: "Connexion requise pour scanner.",
-      pdf_too_big: "PDF trop lourd (2,9 Mo max). Compresse-le ou prends une photo.",
+      bad_request: "Fichier refusé par le serveur (trop lourd, ou version de l'app différente du serveur : recharge la page).",
+      pdf_too_big: "PDF trop lourd (25 Mo max).",
+      pdf_lib: "Module PDF indisponible (connexion ?). Réessaie.",
+      pdf_locked: "PDF protégé par mot de passe.",
+      pdf_unreadable: "PDF illisible.",
       api_error: "La lecture a échoué côté serveur. Réessaie dans un instant.",
       rate_limited: "Trop de lectures d'affilée. Réessaie dans un moment.",
       invalid_json: "Réponse illisible. Réessaie, ou prends la photo plus à plat.",
@@ -536,9 +627,21 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     }).catch(function (e) {
       sc.status = "error";
       sc.error = scanError(e && e.code);
-    }).then(function () { render(); });
+    }).then(function () { pruneGroup(sc); render(); });
   }
 
+  // Dans un PDF multi-pages, les pages sans facture (conditions générales, page vide) sont retirées
+  // automatiquement, tant qu'au moins une page contient une vraie facture.
+  function pruneGroup(sc) {
+    if (!sc.group) return;
+    var g = scans.filter(function (x) { return x.group === sc.group; });
+    if (!g.length || g.some(function (x) { return x.status === "loading"; })) return;
+    function blank(x) { return x.status === "ready" && x.fields && x.fields.euros === "" && (!x.lisible || !x.fields.fournisseur); }
+    if (!g.some(function (x) { return x.status === "ready" && !blank(x); })) return;
+    var drop = g.filter(blank);
+    drop.forEach(function (x) { dropScan(x.id); });
+    if (drop.length) toast(drop.length + " page(s) sans facture ignorée(s)");
+  }
   function findScan(id) {
     for (var i = 0; i < scans.length; i++) if (scans[i].id === id) return scans[i];
     return null;
@@ -562,7 +665,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     if (!quiet) toast("Dépense ajoutée dans Frais");
     return true;
   }
-  function clearScans() { scans.forEach(function (s) { try { URL.revokeObjectURL(s.preview); } catch (e) { } }); scans = []; }
+  function clearScans() { scans.forEach(function (s) { try { URL.revokeObjectURL(s.preview); } catch (e) { } }); scans = []; queue.length = 0; }
 
   function scanSummary(sc, wd) {
     var f = sc.fields, d = wd[f.dayIndex];
@@ -592,7 +695,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
 
   function viewScan(W, wd) {
     var h = '<section class="card"><div class="entry">' +
-      '<p class="muted">Prends une photo ou importe plusieurs images et PDF à la fois. Chaque document devient une dépense à vérifier, puis tu la confirmes. Les fichiers ne sont pas enregistrés.</p>' +
+      '<p class="muted">Prends une photo ou importe plusieurs images et PDF à la fois. Chaque image ou page de PDF devient une dépense à vérifier (8 pages max par PDF), puis tu la confirmes. Les fichiers ne sont pas enregistrés. <small>(version ' + APP_VERSION + ')</small></p>' +
       '<div class="actions">' +
       '<label class="btn good">Photo<input type="file" accept="image/*" capture="environment" data-scan="1" hidden></label>' +
       '<label class="btn">Importer<input type="file" multiple accept="image/*,application/pdf" data-scan="1" hidden></label>' +
@@ -603,9 +706,10 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     scans.forEach(function (sc) {
       var ok = sc.status === "ready" && sc.fields;
       h += '<section class="card"><div class="entry"><div class="scan-top">' +
-        (sc.isPdf ? '<div class="scan-img pdf" title="' + esc(sc.name) + '">PDF</div>' : sc.preview ? '<img class="scan-img" src="' + sc.preview + '" alt="Facture">' : '<div class="scan-img"></div>') +
+        (sc.holder ? '<div class="scan-img pdf" title="' + esc(sc.name) + '">PDF</div>' : sc.preview ? '<img class="scan-img" src="' + sc.preview + '" alt="Facture">' : '<div class="scan-img"></div>') +
         '<div class="scan-st">';
-      if (sc.status === "loading") h += '<span class="pulse">Lecture' + (sc.isPdf ? " du PDF" : " de la facture") + '…</span>';
+      if (sc.label) h += '<span class="muted">' + esc(sc.label) + '</span>';
+      if (sc.status === "loading") h += '<span class="pulse">' + (sc.holder ? "Conversion du PDF" : "Lecture de la facture") + '…</span>';
       else if (sc.status === "error") h += '<p class="warn">' + esc(sc.error) + '</p><div class="actions"><button class="btn" data-act="scanRetry:' + sc.id + '">Réessayer</button><button class="btn line" data-act="scanDrop:' + sc.id + '">Supprimer</button></div>';
       else if (ok && !sc.editing) h += scanSummary(sc, wd);
       h += '</div></div>';
@@ -791,21 +895,18 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
   document.addEventListener("change", function (ev) {
     var el = ev.target;
     if (!el.getAttribute || !el.getAttribute("data-scan")) return;
-    var list = [];
-    Array.prototype.forEach.call(el.files, function (f) {
+    var files = Array.prototype.slice.call(el.files);
+    el.value = "";
+    var n = 0;
+    files.forEach(function (f) {
       var isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
       if (!isPdf && f.type.indexOf("image/") !== 0) return;
-      var sc = { id: "s" + (++scanSeq), file: f, name: f.name, isPdf: isPdf, preview: "", status: "loading", error: "", fields: null };
-      scans.push(sc);
-      list.push(sc);
+      n++;
+      if (isPdf) addPdf(f); else enqueue(newScan(f));
     });
-    el.value = "";
-    if (!list.length) { toast("Choisis une image ou un PDF."); return; }
+    if (!n) { toast("Choisis une image ou un PDF."); return; }
     S.tab = "scan";
     render();
-    var queue = list.slice();
-    function worker() { var sc = queue.shift(); return sc ? analyse(sc).then(worker) : Promise.resolve(); }
-    worker(); worker(); // 2 lectures en parallèle : plus rapide sans saturer le quota
   });
 
   document.addEventListener("click", function (ev) {
@@ -840,6 +941,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       case "scanDrop": dropScan(a[1]); break;
       case "scanRetry":
         var rs = findScan(a[1]);
+        if (rs && rs.holder) { dropScan(rs.id); addPdf(rs.file); return; }
         if (rs) { analyse(rs); return; }
         break;
       case "scanEdit":
