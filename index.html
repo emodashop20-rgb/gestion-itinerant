@@ -131,6 +131,10 @@ select.need, input.need { border-color: var(--warn); }
 .scan-img { width: 76px; height: 76px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); flex: none; }
 .scan-st { min-width: 0; flex: 1; display: grid; gap: 8px; font-size: 13px; }
 .warn { color: var(--warn); font-weight: 600; font-size: 13px; margin: 0; }
+.scan-img.pdf { display: grid; place-items: center; font-weight: 700; color: var(--accent); background: var(--accent-soft); }
+.scan-sum { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.scan-sum strong { font-family: var(--font-head); font-size: 20px; color: var(--accent); }
+.actions .btn { padding: 0 8px; }
 .pulse { color: var(--accent); font-weight: 600; animation: pulse 1.2s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .45; } }
 
@@ -218,7 +222,8 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     return { timeEntries: [0, 1, 2, 3, 4].map(function (i) { return entry(i); }), affaireGroups: [] };
   }
   function newGroup() { return { numDeplacement: "", typeAppareil: "", client: "", villePays: "", expenses: [] }; }
-  function exp(di, obj, desc, eur) { return { dayIndex: di, objet: obj, description: desc, euros: eur }; }
+  function uid() { return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : "x" + Date.now() + Math.random().toString(16).slice(2); }
+  function exp(di, obj, desc, eur, four, src) { return { id: uid(), dayIndex: di, objet: obj, description: desc, euros: eur, fournisseur: four || "", source: src || "manuel" }; }
   function sampleWeek() {
     return {
       timeEntries: [
@@ -246,10 +251,12 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
   var scans = [];
   var scanSeq = 0;
 
-  try {
-    var raw = localStorage.getItem(STORE_KEY);
-    if (raw) S.weeks = JSON.parse(raw) || {};
-  } catch (e) { S.weeks = {}; }
+  // Couche de stockage : seul endroit à remplacer pour passer à Supabase (load/save).
+  var Repo = {
+    load: function () { try { return JSON.parse(localStorage.getItem(STORE_KEY)) || {}; } catch (e) { return {}; } },
+    save: function (weeks) { try { localStorage.setItem(STORE_KEY, JSON.stringify(weeks)); } catch (e) { /* stockage indisponible */ } }
+  };
+  S.weeks = Repo.load();
 
   function wkKey() { return S.yr + "-W" + S.wn; }
   function getWeek() {
@@ -257,9 +264,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     if (!S.weeks[k]) S.weeks[k] = (S.wn === CUR.wn && S.yr === CUR.yr) ? sampleWeek() : blankWeek();
     return S.weeks[k];
   }
-  function persist() {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(S.weeks)); } catch (e) { /* stockage indisponible : la page reste utilisable */ }
-  }
+  function persist() { Repo.save(S.weeks); }
 
   function grpTotal(g) { return sum(g.expenses, "euros"); }
   function calc(key) {
@@ -370,6 +375,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
             TYPES.map(function (t) { return '<option' + (t === ex.objet ? " selected" : "") + '>' + t + '</option>'; }).join("") + '</select>' +
             '<input class="amt" type="text" inputmode="decimal" data-num="1" data-path="' + base + 'euros" value="' + esc(ex.euros) + '" placeholder="0,00 €" aria-label="Montant en euros">' +
             '<button class="icon danger mini" data-act="delExp:' + gi + ":" + ei + '" aria-label="Supprimer cette dépense">' + I.trash + '</button></div>' +
+            '<input type="text" data-path="' + base + 'fournisseur" value="' + esc(ex.fournisseur || "") + '" placeholder="Fournisseur (facultatif)" aria-label="Fournisseur">' +
             '<input type="text" data-path="' + base + 'description" value="' + esc(ex.description) + '" placeholder="Description (facultatif)" aria-label="Description"></div>';
         });
         h += '<button class="btn ghost" data-act="addExp:' + gi + ":" + d.i + '">' + I.plus + 'Ajouter une dépense</button></div></div>';
@@ -391,7 +397,8 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     "- \"date\" : date de la facture au format AAAA-MM-JJ, ou null si tu ne la lis pas clairement",
     "- \"type\" : exactement une valeur parmi " + TYPES.join(", "),
     "- \"montant\" : montant total TTC payé, en nombre avec un point décimal (exemple 18.5), ou null si illisible",
-    "- \"description\" : très court, nom de l'établissement et ville si visibles, 60 caractères maximum",
+    "- \"fournisseur\" : entreprise émettrice, 60 caractères maximum, ou null",
+    "- \"description\" : objet de la dépense, ville si visible, 60 caractères maximum",
     "- \"lisible\" : false si l'image n'est pas une facture ou un ticket lisible, sinon true",
     "",
     "Règles : Peage pour l'autoroute, Carburant pour une station-service, Hotel pour un hébergement, Repas pour un restaurant ou un café, Parking pour du stationnement, Autre sinon.",
@@ -421,42 +428,67 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       date: wd[Math.min(scanSeq, 4)].iso,
       type: t,
       montant: [18.5, 64.2, 12.8, 89, 6.5][scanSeq % 5],
+      fournisseur: "Fournisseur démo",
       description: "Lecture simulée (mode local)",
       lisible: true
     };
   }
-  // Réduit la photo (max 1600 px, JPEG) : une photo de téléphone fait plusieurs Mo, Vercel limite les envois à ~4,5 Mo.
+  // Réglages de vitesse : plus petit = plus rapide. Si des montants sont mal lus, monte à 1400 / 0.7.
+  var IMG_MAX = 1000, IMG_QUALITY = 0.6;
+  // Réduit la photo (JPEG) : une photo de téléphone fait plusieurs Mo, Vercel limite les envois à ~4,5 Mo.
   function compressImage(file) {
     return new Promise(function (resolve, reject) {
       var url = URL.createObjectURL(file);
       var img = new Image();
       img.onload = function () {
-        var max = 1600, r = Math.min(1, max / Math.max(img.width, img.height));
+        var max = IMG_MAX, r = Math.min(1, max / Math.max(img.width, img.height));
         var c = document.createElement("canvas");
         c.width = Math.round(img.width * r); c.height = Math.round(img.height * r);
         c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
         URL.revokeObjectURL(url);
-        resolve(c.toDataURL("image/jpeg", 0.8).split(",")[1]);
+        resolve(c.toDataURL("image/jpeg", IMG_QUALITY).split(",")[1]);
       };
       img.onerror = function () { URL.revokeObjectURL(url); reject({ code: "image_rejected" }); };
       img.src = url;
     });
   }
-  function readInvoice(file) {
+  var PDF_MAX = 2900000; // au-delà, l'envoi dépasse la limite de Vercel (~4,5 Mo une fois encodé)
+  // Branché sur Supabase plus tard : return { Authorization: "Bearer " + session.access_token };
+  function authHeaders() { return {}; }
+  function fileB64(f) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve(String(r.result).split(",")[1]); };
+      r.onerror = function () { reject({ code: "image_rejected" }); };
+      r.readAsDataURL(f);
+    });
+  }
+  // Prépare le fichier une seule fois : image réduite (aussi utilisée comme miniature) ou PDF tel quel.
+  function prepare(sc) {
+    if (sc.payload) return Promise.resolve(sc.payload);
+    if (sc.isPdf) {
+      if (sc.file.size > PDF_MAX) return Promise.reject({ code: "pdf_too_big" });
+      return fileB64(sc.file).then(function (b64) { return (sc.payload = { b64: b64, mime: "application/pdf" }); });
+    }
+    return compressImage(sc.file).then(function (b64) {
+      sc.preview = "data:image/jpeg;base64," + b64;
+      return (sc.payload = { b64: b64, mime: "image/jpeg" });
+    });
+  }
+  function readInvoice(sc) {
     return getSample().then(function (sample) {
-      if (sample) return sample.json(SCAN_PROMPT, { images: file });
-      return compressImage(file).then(function (b64) {
-        return fetch(API_URL, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ image: b64, mime: "image/jpeg" })
-        }).then(function (r) {
-          if (r.status === 404) return demoRead();      // pas d'API (ouverture en local) : lecture simulée
-          if (r.status === 429) throw { code: "rate_limited" };
-          if (!r.ok) throw { code: "api_error" };
-          return r.json();
-        }, function () { return demoRead(); });          // réseau indisponible (file://) : lecture simulée
-      });
+      if (sample) return sample.json(SCAN_PROMPT, { images: sc.file });
+      return fetch(API_URL, {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify({ image: sc.payload.b64, mime: sc.payload.mime })
+      }).then(function (r) {
+        if (r.status === 404) return demoRead();      // pas d'API (ouverture en local) : lecture simulée
+        if (r.status === 401) throw { code: "auth" };
+        if (r.status === 429) throw { code: "rate_limited" };
+        if (!r.ok) throw { code: "api_error" };
+        return r.json();
+      }, function () { return demoRead(); });          // réseau indisponible (file://) : lecture simulée
     });
   }
 
@@ -466,6 +498,8 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       unavailable: "La lecture par IA n'est pas disponible dans cet aperçu.",
       images_unavailable: "L'envoi de photos n'est pas disponible dans cet aperçu.",
       image_rejected: "Photo refusée (format ou taille). Essaie une autre photo.",
+      auth: "Connexion requise pour scanner.",
+      pdf_too_big: "PDF trop lourd (2,9 Mo max). Compresse-le ou prends une photo.",
       api_error: "La lecture a échoué côté serveur. Réessaie dans un instant.",
       rate_limited: "Trop de lectures d'affilée. Réessaie dans un moment.",
       invalid_json: "Réponse illisible. Réessaie, ou prends la photo plus à plat.",
@@ -478,7 +512,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     sc.status = "loading";
     sc.error = "";
     render();
-    return readInvoice(sc.file).then(function (j) {
+    return prepare(sc).then(function () { render(); return readInvoice(sc); }).then(function (j) {
       j = j || {};
       sc.simulated = !!j._simulated;
       var montant = j.montant;
@@ -489,11 +523,13 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       if (date) weekDates(S.wn, S.yr).forEach(function (d) { if (d.iso === date) idx = d.i; });
       sc.status = "ready";
       sc.lisible = j.lisible !== false;
+      sc.editing = !sc.lisible || idx < 0 || montant == null;
       sc.dateLue = date || "";
       sc.fields = {
         dayIndex: idx,
         objet: TYPES.indexOf(j.type) >= 0 ? j.type : "Autre",
         euros: montant != null ? String(montant) : "",
+        fournisseur: typeof j.fournisseur === "string" ? j.fournisseur.slice(0, 60) : "",
         description: typeof j.description === "string" ? j.description.slice(0, 80) : "",
         groupIdx: 0
       };
@@ -513,42 +549,71 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
       return true;
     });
   }
+  // Transforme un scan validé en note de frais (dans la semaine affichée). Renvoie false s'il manque une info.
+  function confirmScan(sc, W, quiet) {
+    if (!sc || !sc.fields || sc.status !== "ready") return false;
+    var f = sc.fields;
+    if (f.dayIndex < 0) { if (!quiet) toast("Choisis le jour de la dépense."); sc.editing = true; return false; }
+    if (f.euros === "") { if (!quiet) toast("Indique le montant."); sc.editing = true; return false; }
+    if (!W.affaireGroups.length) W.affaireGroups.push(newGroup());
+    var gi = W.affaireGroups[f.groupIdx] ? f.groupIdx : 0;
+    W.affaireGroups[gi].expenses.push(exp(f.dayIndex, f.objet, f.description, f.euros, f.fournisseur, "scan"));
+    dropScan(sc.id);
+    if (!quiet) toast("Dépense ajoutée dans Frais");
+    return true;
+  }
   function clearScans() { scans.forEach(function (s) { try { URL.revokeObjectURL(s.preview); } catch (e) { } }); scans = []; }
+
+  function scanSummary(sc, wd) {
+    var f = sc.fields, d = wd[f.dayIndex];
+    var warn = sc.simulated ? "Lecture simulée (pas d\'API) : valeurs fictives." : !sc.lisible ? "Facture peu lisible : vérifie." : f.dayIndex < 0 ? (sc.dateLue ? "Date lue " + sc.dateLue.split("-").reverse().join("/") + " hors semaine S" + S.wn + "." : "Date non lue.") : "";
+    return '<div class="scan-sum"><b>' + esc(f.fournisseur || "Fournisseur inconnu") + '</b>' +
+      '<span class="muted">' + esc(f.objet) + ' · ' + (d ? dayLabel(d) : "jour à choisir") + '</span>' +
+      '<strong>' + (f.euros === "" ? "Montant ?" : fmtE(num(f.euros))) + '</strong>' +
+      (f.description ? '<span class="muted">' + esc(f.description) + '</span>' : "") +
+      (warn ? '<p class="warn">' + warn + '</p>' : "") + '</div>';
+  }
+  function scanEditor(sc, W, wd) {
+    var f = sc.fields, id = sc.id, h = "";
+    if (W.affaireGroups.length > 1) {
+      h += '<select data-sc="' + id + '|groupIdx" aria-label="Affaire">' + W.affaireGroups.map(function (g, gi) {
+        return '<option value="' + gi + '"' + (gi === f.groupIdx ? " selected" : "") + '>Affaire #' + (gi + 1) + (g.numDeplacement ? " · " + esc(g.numDeplacement) : "") + '</option>';
+      }).join("") + '</select>';
+    }
+    h += '<select class="' + (f.dayIndex < 0 ? "need" : "") + '" data-sc="' + id + '|dayIndex" aria-label="Jour"><option value="-1">-- Jour --</option>' +
+      wd.map(function (d) { return '<option value="' + d.i + '"' + (d.i === f.dayIndex ? " selected" : "") + '>' + dayLabel(d) + '</option>'; }).join("") + '</select>';
+    h += '<div class="exp-row"><select data-sc="' + id + '|objet" aria-label="Type">' +
+      TYPES.map(function (t) { return '<option' + (t === f.objet ? " selected" : "") + '>' + t + '</option>'; }).join("") + '</select>' +
+      '<input class="amt' + (f.euros === "" ? " need" : "") + '" type="text" inputmode="decimal" data-sc="' + id + '|euros" value="' + esc(f.euros) + '" placeholder="TTC €" aria-label="Montant TTC"></div>';
+    h += '<input type="text" data-sc="' + id + '|fournisseur" value="' + esc(f.fournisseur) + '" placeholder="Fournisseur" aria-label="Fournisseur">' +
+      '<input type="text" data-sc="' + id + '|description" value="' + esc(f.description) + '" placeholder="Description" aria-label="Description">';
+    return h;
+  }
 
   function viewScan(W, wd) {
     var h = '<section class="card"><div class="entry">' +
-      '<p class="muted">Prends une photo de la facture ou choisis-la dans ta galerie : l\'IA lit la date, le type et le montant. Tu vérifies, puis tu l\'ajoutes aux frais. Les photos ne sont pas enregistrées.</p>' +
+      '<p class="muted">Prends une photo ou importe plusieurs images et PDF à la fois. Chaque document devient une dépense à vérifier, puis tu la confirmes. Les fichiers ne sont pas enregistrés.</p>' +
       '<div class="actions">' +
       '<label class="btn good">Photo<input type="file" accept="image/*" capture="environment" data-scan="1" hidden></label>' +
-      '<label class="btn">Galerie<input type="file" multiple accept="image/*" data-scan="1" hidden></label>' +
+      '<label class="btn">Importer<input type="file" multiple accept="image/*,application/pdf" data-scan="1" hidden></label>' +
       '</div></div></section>';
-    if (!scans.length) return h + '<div class="empty"><p>Aucune facture à lire</p></div>';
+    if (!scans.length) return h + '<div class="empty"><p>Aucun document à lire</p></div>';
+    var ready = scans.filter(function (sc) { return sc.status === "ready" && sc.fields && sc.fields.dayIndex >= 0 && sc.fields.euros !== ""; }).length;
+    if (ready > 1) h += '<button class="btn good block" data-act="scanAll">Tout confirmer (' + ready + ')</button>';
     scans.forEach(function (sc) {
-      var f = sc.fields;
-      h += '<section class="card"><div class="entry"><div class="scan-top">' + (sc.preview ? '<img class="scan-img" src="' + sc.preview + '" alt="Facture">' : '<div class="scan-img"></div>') + '<div class="scan-st">';
-      if (sc.status === "loading") h += '<span class="pulse">Lecture de la facture…</span>';
-      else if (sc.status === "error") {
-        h += '<p class="warn">' + esc(sc.error) + '</p><div class="actions"><button class="btn" data-act="scanRetry:' + sc.id + '">Réessayer</button><button class="btn line" data-act="scanDrop:' + sc.id + '">Ignorer</button></div>';
-      } else h += '<span class="' + (sc.lisible ? "muted" : "warn") + '">' + (sc.simulated ? "Lecture simulée (pas d\'API connectée) : valeurs fictives, corrige-les." : sc.lisible ? "Vérifie les champs avant d\'ajouter." : "Facture peu lisible : vérifie chaque champ.") + '</span>';
+      var ok = sc.status === "ready" && sc.fields;
+      h += '<section class="card"><div class="entry"><div class="scan-top">' +
+        (sc.isPdf ? '<div class="scan-img pdf" title="' + esc(sc.name) + '">PDF</div>' : sc.preview ? '<img class="scan-img" src="' + sc.preview + '" alt="Facture">' : '<div class="scan-img"></div>') +
+        '<div class="scan-st">';
+      if (sc.status === "loading") h += '<span class="pulse">Lecture' + (sc.isPdf ? " du PDF" : " de la facture") + '…</span>';
+      else if (sc.status === "error") h += '<p class="warn">' + esc(sc.error) + '</p><div class="actions"><button class="btn" data-act="scanRetry:' + sc.id + '">Réessayer</button><button class="btn line" data-act="scanDrop:' + sc.id + '">Supprimer</button></div>';
+      else if (ok && !sc.editing) h += scanSummary(sc, wd);
       h += '</div></div>';
-      if (sc.status === "ready" && f) {
-        if (W.affaireGroups.length > 1) {
-          h += '<select data-sc="' + sc.id + '|groupIdx" aria-label="Affaire">' + W.affaireGroups.map(function (g, gi) {
-            return '<option value="' + gi + '"' + (gi === f.groupIdx ? " selected" : "") + '>Affaire #' + (gi + 1) + (g.numDeplacement ? " · " + esc(g.numDeplacement) : "") + '</option>';
-          }).join("") + '</select>';
-        } else if (!W.affaireGroups.length) {
-          h += '<p class="muted">Une affaire sera créée dans l\'onglet Frais.</p>';
-        }
-        h += '<select class="' + (f.dayIndex < 0 ? "need" : "") + '" data-sc="' + sc.id + '|dayIndex" aria-label="Jour"><option value="-1">-- Jour --</option>' +
-          wd.map(function (d) { return '<option value="' + d.i + '"' + (d.i === f.dayIndex ? " selected" : "") + '>' + dayLabel(d) + '</option>'; }).join("") + '</select>';
-        if (f.dayIndex < 0) {
-          h += '<p class="warn">' + (sc.dateLue ? "Date lue : " + sc.dateLue.split("-").reverse().join("/") + ", hors de la semaine S" + S.wn + ". Choisis le jour." : "Date non lue. Choisis le jour.") + '</p>';
-        }
-        h += '<div class="exp-row"><select data-sc="' + sc.id + '|objet" aria-label="Type">' +
-          TYPES.map(function (t) { return '<option' + (t === f.objet ? " selected" : "") + '>' + t + '</option>'; }).join("") + '</select>' +
-          '<input class="amt' + (f.euros === "" ? " need" : "") + '" type="text" inputmode="decimal" data-sc="' + sc.id + '|euros" value="' + esc(f.euros) + '" placeholder="0,00 €" aria-label="Montant en euros"></div>' +
-          '<input type="text" data-sc="' + sc.id + '|description" value="' + esc(f.description) + '" placeholder="Description" aria-label="Description">' +
-          '<div class="actions"><button class="btn good" data-act="scanAdd:' + sc.id + '">' + I.plus + 'Ajouter aux frais</button><button class="btn line" data-act="scanDrop:' + sc.id + '">Ignorer</button></div>';
+      if (ok) {
+        if (sc.editing) h += scanEditor(sc, W, wd);
+        h += '<div class="actions"><button class="btn good" data-act="scanAdd:' + sc.id + '">Confirmer</button>' +
+          '<button class="btn line" data-act="scanEdit:' + sc.id + '">' + (sc.editing ? "Terminer" : "Modifier") + '</button>' +
+          '<button class="btn line" data-act="scanDrop:' + sc.id + '">Supprimer</button></div>';
       }
       h += '</div></section>';
     });
@@ -604,7 +669,7 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
           .sort(function (a, b) { return (a.ex.dayIndex - b.ex.dayIndex) || (a.i - b.i); })
           .forEach(function (o) {
             var d = wd[o.ex.dayIndex];
-            h += '<tr><td>' + d.jour + " " + d.date + '</td><td>' + esc(o.ex.objet || "-") + (o.ex.description ? " · " + esc(o.ex.description) : "") + '</td><td class="r">' + fmtE(num(o.ex.euros)) + '</td></tr>';
+            h += '<tr><td>' + d.jour + " " + d.date + '</td><td>' + esc(o.ex.objet || "-") + (o.ex.fournisseur ? " · " + esc(o.ex.fournisseur) : "") + (o.ex.description ? " · " + esc(o.ex.description) : "") + '</td><td class="r">' + fmtE(num(o.ex.euros)) + '</td></tr>';
           });
         h += '<tr class="sum"><td colspan="2" class="r">Total affaire</td><td class="r">' + fmtE(grpTotal(g)) + '</td></tr></tbody></table></div>';
       });
@@ -728,21 +793,19 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
     if (!el.getAttribute || !el.getAttribute("data-scan")) return;
     var list = [];
     Array.prototype.forEach.call(el.files, function (f) {
-      if (f.type.indexOf("image/") !== 0) return;
-      var sc = { id: "s" + (++scanSeq), file: f, preview: "", status: "loading", error: "", fields: null };
-      (function (target) {
-        var fr = new FileReader();
-        fr.onload = function () { target.preview = fr.result; render(); };
-        fr.readAsDataURL(f);
-      })(sc);
+      var isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+      if (!isPdf && f.type.indexOf("image/") !== 0) return;
+      var sc = { id: "s" + (++scanSeq), file: f, name: f.name, isPdf: isPdf, preview: "", status: "loading", error: "", fields: null };
       scans.push(sc);
       list.push(sc);
     });
     el.value = "";
-    if (!list.length) { toast("Choisis une photo (image)."); return; }
+    if (!list.length) { toast("Choisis une image ou un PDF."); return; }
     S.tab = "scan";
     render();
-    list.reduce(function (chain, sc) { return chain.then(function () { return analyse(sc); }); }, Promise.resolve());
+    var queue = list.slice();
+    function worker() { var sc = queue.shift(); return sc ? analyse(sc).then(worker) : Promise.resolve(); }
+    worker(); worker(); // 2 lectures en parallèle : plus rapide sans saturer le quota
   });
 
   document.addEventListener("click", function (ev) {
@@ -779,15 +842,17 @@ textarea#sumTxt { width: 100%; min-height: 150px; font-size: 13px; padding: 10px
         var rs = findScan(a[1]);
         if (rs) { analyse(rs); return; }
         break;
+      case "scanEdit":
+        var se = findScan(a[1]);
+        if (se) se.editing = !se.editing;
+        break;
       case "scanAdd":
-        var s = findScan(a[1]);
-        if (!s || !s.fields) break;
-        if (s.fields.dayIndex < 0) { toast("Choisis le jour de la dépense."); return; }
-        if (!W.affaireGroups.length) W.affaireGroups.push(newGroup());
-        var gi = W.affaireGroups[s.fields.groupIdx] ? s.fields.groupIdx : 0;
-        W.affaireGroups[gi].expenses.push(exp(s.fields.dayIndex, s.fields.objet, s.fields.description, s.fields.euros));
-        dropScan(s.id);
-        toast("Dépense ajoutée dans Frais");
+        if (!confirmScan(findScan(a[1]), W)) { render(); return; }
+        break;
+      case "scanAll":
+        var n = 0;
+        scans.slice().forEach(function (sc) { if (confirmScan(sc, W, true)) n++; });
+        toast(n + " dépense(s) ajoutée(s) dans Frais");
         break;
       case "reset":
         if (!wasArmed) { S.armed = true; }
